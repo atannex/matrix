@@ -54,8 +54,7 @@ class FollowSignal extends Signal
         );
 
         if ($follow->wasRecentlyCreated) {
-            $this->refresh($item);
-            $this->counters()->increment($item, [], ['followers' => 1]);
+            $this->counters()->increment($item, ['followers' => 1]);
             $this->matrix()->dispatch(new Followed($item, $actor, $follow));
         }
 
@@ -72,9 +71,12 @@ class FollowSignal extends Signal
             return false;
         }
 
-        $follow->delete();
+        // Only the request that removed the row takes from the total.
+        if ($this->newQuery($item)->whereKey($follow->getKey())->delete() === 0) {
+            return false;
+        }
 
-        $this->refresh($item);
+        $this->counters()->decrement($item, ['followers' => 1]);
         $this->matrix()->dispatch(new Unfollowed($item, $actor, $follow));
 
         return true;

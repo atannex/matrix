@@ -9,6 +9,7 @@ use Atannex\Matrix\Exceptions\EngagementRefused;
 use Atannex\Matrix\Models\DailyCounter;
 use Atannex\Matrix\Tests\Fixtures\Author;
 use Atannex\Matrix\Tests\TestCase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Validation\ValidationException;
 
@@ -39,6 +40,41 @@ class ReactionsTest extends TestCase
         $this->assertTrue($article->matrix($guest)->undislike());
         $this->assertSame(0, $article->matrixStats()->dislikes());
         $this->assertFalse($article->matrixStats()->has('reactions.dislike'));
+    }
+
+    public function test_reacting_never_recounts_the_items_rows(): void
+    {
+        $article = $this->article();
+        $ada = $this->account();
+        $table = config('matrix.tables.reaction');
+        $counts = 0;
+
+        DB::listen(function ($query) use ($table, &$counts) {
+            if (str_contains($query->sql, $table) && preg_match('/count\(|group by/i', $query->sql)) {
+                $counts++;
+            }
+        });
+
+        $article->matrix($ada)->like();
+        $article->matrix($this->guest())->like();
+        $article->matrix($ada)->react('love');
+        $article->matrix($ada)->unreact();
+
+        $this->assertSame(0, $counts);
+        $this->assertEquals(['like' => 1], $article->matrixStats()->reactionBreakdown());
+        $this->assertSame(1, $article->matrixStats()->reactions);
+    }
+
+    public function test_a_drifted_total_never_goes_below_zero(): void
+    {
+        $article = $this->article();
+        $actor = $this->guest();
+
+        $article->matrix($actor)->like();
+        DB::table(config('matrix.tables.counter'))->update(['value' => 0]);
+        $article->matrix($actor)->unlike();
+
+        $this->assertSame([], $article->matrixStats()->all());
     }
 
     public function test_toggle_takes_the_same_reaction_back(): void

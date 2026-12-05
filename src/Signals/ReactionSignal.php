@@ -74,14 +74,30 @@ class ReactionSignal extends Signal
                 $this->subjectKey($item) + ['actor_key' => $actor->key],
                 [...$actor->attributes(), 'type' => $type],
             );
+
+            // Another request created it first.
+            if (! $reaction->wasRecentlyCreated && ($previous = $reaction->type) === $type) {
+                return $type;
+            }
         }
 
-        if ($reaction->type !== $type) {
-            $reaction->update(['type' => $type]);
+        if ($reaction->wasRecentlyCreated) {
+            $this->counters()->increment($item, ['reactions' => 1, "reactions.{$type}" => 1]);
+        } elseif ($this->newQuery($item)->whereKey($reaction->getKey())->where('type', $previous)->update(['type' => $type]) === 1) {
+            $this->counters()->decrement($item, ["reactions.{$previous}" => 1]);
+            $this->counters()->increment($item, ["reactions.{$type}" => 1]);
+        } else {
+            // Switched or removed by another request meanwhile: recount instead.
+            $reaction = $this->newQuery($item)->updateOrCreate(
+                $this->subjectKey($item) + ['actor_key' => $actor->key],
+                [...$actor->attributes(), 'type' => $type],
+            );
+            $this->refresh($item);
+            $this->counters()->increment($item, [], ["reactions.{$type}" => 1]);
         }
 
-        $this->refresh($item);
-        $this->counters()->increment($item, [], array_filter(["reactions.{$type}" => 1, 'reactions' => $previous === null ? 1 : 0]));
+        $reaction->forceFill(['type' => $type])->syncOriginal();
+
         $this->matrix()->dispatch(new Reacted($item, $actor, $reaction, ['type' => $type, 'previous' => $previous]));
 
         return $type;
@@ -102,9 +118,15 @@ class ReactionSignal extends Signal
             return null;
         }
 
-        $reaction->delete();
+        // Only the request that removed the row (with the type it read) takes from the totals.
+        if ($this->newQuery($item)->whereKey($reaction->getKey())->where('type', $reaction->type)->delete() === 1) {
+            $this->counters()->decrement($item, ['reactions' => 1, "reactions.{$reaction->type}" => 1]);
+        } elseif ($only === null && $this->newQuery($item)->whereKey($reaction->getKey())->delete() === 1) {
+            $this->refresh($item); // switched meanwhile
+        } else {
+            return null;
+        }
 
-        $this->refresh($item);
         $this->matrix()->dispatch(new Unreacted($item, $actor, $reaction, ['type' => $reaction->type]));
 
         return $reaction->type;

@@ -20,8 +20,9 @@ use InvalidArgumentException;
  * per item, day and metric). Narrow rows mean any signal can add metrics
  * without a migration.
  *
- * High-volume signals add to the totals atomically; toggles recount the
- * item from the raw rows (see Signal::recount), so they never drift.
+ * High-volume signals and one-per-actor toggles (reactions, follows) add to
+ * and take from the totals atomically; the other toggles recount the item
+ * from the raw rows (see Signal::recount). matrix:recount fixes any drift.
  */
 final class Counters
 {
@@ -65,6 +66,47 @@ final class Counters
         foreach (array_filter($daily) as $metric => $amount) {
             $this->add($type, $this->table('daily'), $key + ['day' => $now->toDateString(), 'metric' => $this->metric($metric)], (int) $amount, $now);
         }
+    }
+
+    /**
+     * Take from the item's totals (not the daily rollups, which record
+     * activity). A total never goes below zero and is removed at zero, as a
+     * recount would leave it.
+     *
+     * @param  array<string, int>  $totals  metric => amount
+     */
+    public function decrement(Model $item, array $totals): void
+    {
+        [$type, $id] = [$item->getMorphClass(), $item->getKey()];
+        $totals = array_filter($totals);
+
+        if ($totals === []) {
+            return;
+        }
+
+        $value = $this->connection($type)->getQueryGrammar()->wrap('value');
+
+        $this->connection($type)->transaction(function () use ($type, $id, $totals, $value) {
+            foreach ($totals as $metric => $amount) {
+                $amount = (int) $amount;
+
+                $this->query('counter', $type)
+                    ->where('engageable_type', $type)
+                    ->where('engageable_id', $id)
+                    ->where('metric', $this->metric($metric))
+                    ->update([
+                        'value' => $this->connection($type)->raw("case when {$value} > {$amount} then {$value} - {$amount} else 0 end"),
+                        'updated_at' => now(),
+                    ]);
+            }
+
+            $this->query('counter', $type)
+                ->where('engageable_type', $type)
+                ->where('engageable_id', $id)
+                ->whereIn('metric', array_keys($totals))
+                ->where('value', '<=', 0)
+                ->delete();
+        });
     }
 
     /**

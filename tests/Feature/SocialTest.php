@@ -8,6 +8,7 @@ use Atannex\Matrix\Exceptions\EngagementRefused;
 use Atannex\Matrix\Facades\Matrix;
 use Atannex\Matrix\Tests\Fixtures\Article;
 use Atannex\Matrix\Tests\TestCase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 class SocialTest extends TestCase
@@ -47,6 +48,33 @@ class SocialTest extends TestCase
         $this->assertTrue($article->matrix($actor)->bookmarked());
         $article->matrix($actor)->unbookmark();
         $this->assertSame(0, $article->matrixStats()->bookmarks);
+    }
+
+    public function test_following_never_recounts_the_items_rows(): void
+    {
+        $article = $this->article();
+        $ada = $this->account();
+        $bo = $this->account($this->user('Bo'));
+        $table = config('matrix.tables.follow');
+        $counts = 0;
+
+        DB::listen(function ($query) use ($table, &$counts) {
+            if (str_contains($query->sql, $table) && str_contains(strtolower($query->sql), 'count(')) {
+                $counts++;
+            }
+        });
+
+        $article->matrix($ada)->follow();
+        $article->matrix($ada)->follow(); // already following
+        $article->matrix($bo)->follow();
+        $article->matrix($ada)->unfollow();
+        $article->matrix($ada)->unfollow(); // not following
+
+        $this->assertSame(0, $counts);
+        $this->assertSame(1, $article->matrixStats()->followers);
+
+        $article->matrix($bo)->unfollow();
+        $this->assertFalse($article->matrixStats()->has('followers'));
     }
 
     public function test_follows_need_an_account_by_default(): void
