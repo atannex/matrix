@@ -127,27 +127,23 @@ abstract class Signal
     */
 
     /**
-     * Every item that has rows of this signal.
+     * Queries selecting the items this signal's rows are about, one per
+     * connection that may hold them (duplicates included; callers union them).
      *
-     * @return Collection<int, array{type: string, id: int|string}>
+     * @return list<QueryBuilder>
      */
-    public function subjects(?string $type = null): Collection
+    public function subjects(?string $type = null): array
     {
         if ($this->table() === null || $this->model() === null) {
-            return collect();
+            return [];
         }
 
-        $subjects = collect();
-
-        foreach ($type !== null ? [$this->connectionName($type)] : $this->connections() as $connection) {
-            $subjects = $subjects->concat($this->db($connection)
+        return array_map(
+            fn (?string $connection) => $this->db($connection)
                 ->when($type, fn (QueryBuilder $q) => $q->where('engageable_type', $type))
-                ->distinct()
-                ->get(['engageable_type', 'engageable_id'])
-                ->map(fn (object $row) => ['type' => $row->engageable_type, 'id' => $row->engageable_id]));
-        }
-
-        return $subjects;
+                ->select(['engageable_type', 'engageable_id']),
+            $type !== null ? [$this->connectionName($type)] : $this->connections(),
+        );
     }
 
     /**
@@ -155,8 +151,23 @@ abstract class Signal
      */
     public function forget(string $type, int|string $id): void
     {
-        if ($this->table() !== null && $this->model() !== null) {
-            $this->base($type)->where('engageable_type', $type)->where('engageable_id', $id)->delete();
+        $this->forgetMany($type, [$id]);
+    }
+
+    /**
+     * Remove every row about several items of one type (they were deleted).
+     * A signal that cleans up more than its rows overrides this.
+     *
+     * @param  array<int, int|string>  $ids
+     */
+    public function forgetMany(string $type, array $ids): void
+    {
+        if ($this->table() === null || $this->model() === null) {
+            return;
+        }
+
+        foreach (array_chunk($ids, 500) as $chunk) {
+            $this->base($type)->where('engageable_type', $type)->whereIn('engageable_id', $chunk)->delete();
         }
     }
 
@@ -171,8 +182,9 @@ abstract class Signal
 
     /**
      * An account is being deleted: remove its rows (belongsToAccount) or
-     * detach them from it, so a later account given the same id does not
-     * inherit them.
+     * detach them from it and clear their IP, session and user agent, so
+     * neither a later account given the same id nor anyone reading the
+     * table can tie them back to the person.
      *
      * @return array<int, array{type: string, id: int|string}> items whose totals changed
      */
@@ -186,10 +198,19 @@ abstract class Signal
 
         foreach ($this->connections() as $connection) {
             if (! $this->belongsToAccount()) {
+                // Kept for the totals, with nothing left that points back to the person.
+                /** @var Connection $db */
+                $db = $this->db($connection)->getConnection();
+
+                $personal = array_intersect(
+                    ['ip_address', 'session_id', 'user_agent'],
+                    $db->getSchemaBuilder()->getColumnListing((string) $this->table()),
+                );
+
                 $this->db($connection)->where('user_id', $userId)->update([
                     'user_id' => null,
                     'actor_key' => 'deleted_'.Str::uuid(),
-                ]);
+                ] + array_fill_keys($personal, null));
 
                 continue;
             }

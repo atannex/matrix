@@ -78,6 +78,35 @@ class QueryTest extends TestCase
         $this->assertSame(5, (int) Article::withMatrixSince('views', now()->subDays(30))->find($old->id)->matrix_views_since);
     }
 
+    public function test_trending_defaults_to_the_last_seven_days(): void
+    {
+        $article = $this->article();
+        $this->travel(-7)->days();
+        $article->matrix($this->guest())->view();
+        $this->travelBack();
+
+        $this->assertEqualsWithDelta(0.0, (float) Article::trending()->first()->matrix_trending, 0.001);
+    }
+
+    public function test_windows_use_the_applications_dates(): void
+    {
+        $article = $this->article();
+        $this->travelTo(now()->setTime(23, 0));
+        $article->matrix($this->guest())->view();
+
+        // Already tomorrow in Douala, still today in UTC (the app's timezone).
+        $this->assertSame([$article->id], Article::whereMatrixSince('views', now()->setTimezone('Africa/Douala'))->pluck('id')->all());
+    }
+
+    public function test_engaged_by_skips_removed_rows(): void
+    {
+        $article = $this->article();
+        $actor = $this->account();
+        $article->matrix($actor)->review('A thorough, balanced piece.', 4)->delete();
+
+        $this->assertSame([], Article::whereEngagedBy($actor, 'review')->pluck('id')->all());
+    }
+
     public function test_all_time_score_and_average_rating_subqueries(): void
     {
         [$viewed, $liked] = [$this->article(), $this->article()];
@@ -115,6 +144,21 @@ class QueryTest extends TestCase
         $this->assertSame(1, $stats->views);
         $this->assertSame(0, $stats->reaction('wow'));
         $this->assertSame(30, $stats->read_seconds);
+    }
+
+    public function test_recount_clears_totals_whose_rows_are_gone_and_pages_through_every_item(): void
+    {
+        $orphan = $this->article();
+        $orphan->matrix($this->guest())->like();
+        Reaction::query()->delete(); // behind the counters' back
+
+        $articles = collect(range(1, 5))->map(fn () => tap($this->article(), fn ($a) => $a->matrix($this->guest())->view()));
+        Counter::query()->where('metric', 'views')->update(['value' => 7]);
+
+        $this->assertSame(6, Matrix::counters()->rebuild(page: 2));
+
+        $this->assertSame([], $orphan->matrixStats()->all());
+        $articles->each(fn ($a) => $this->assertSame(1, $a->matrixStats()->views));
     }
 
     public function test_batch_stats_and_eager_loading(): void

@@ -5,14 +5,18 @@ declare(strict_types=1);
 namespace Atannex\Matrix\Support;
 
 use Atannex\Matrix\Actor;
+use Atannex\Matrix\Enums\Status;
 use Atannex\Matrix\Matrix;
 use Atannex\Matrix\Models\Comment;
 use Atannex\Matrix\Models\Review;
+use Atannex\Matrix\Stats;
 use Atannex\Matrix\Signals\CommentSignal;
 use Atannex\Matrix\Subject;
+use Illuminate\Support\Arr;
 
 /**
- * Public JSON shapes for the API. Never includes emails, IPs or actor keys.
+ * Public JSON shapes for the API. Never includes emails, IPs, actor keys or
+ * report counts.
  */
 final class Presenter
 {
@@ -21,16 +25,20 @@ final class Presenter
     ) {}
 
     /**
+     * The item's totals and the actor's state; pass both when they were
+     * loaded for many items at once (Matrix::statsFor(), statesFor()).
+     *
+     * @param  array<string, mixed>|null  $state
      * @return array<string, mixed>
      */
-    public function subject(Subject $subject): array
+    public function subject(Subject $subject, ?Stats $stats = null, ?array $state = null): array
     {
-        $stats = $subject->stats();
+        $stats ??= $subject->stats();
 
         return [
-            'stats' => $stats->toArray(),
+            'stats' => Arr::except($stats->toArray(), 'reports'),
             'reactions' => $stats->reactionBreakdown(),
-            'state' => $subject->state(),
+            'state' => $state ?? $subject->state(),
         ];
     }
 
@@ -41,15 +49,18 @@ final class Presenter
     {
         $comments = $this->matrix->signal(CommentSignal::class);
         $stats = $comment->matrixStats();
+        $status = $this->status($comment, $actor);
 
         return [
             'id' => $comment->getKey(),
             'parent_id' => $comment->parent_id,
             'depth' => $comment->depth,
-            'author' => $comment->authorName(),
-            'body' => $comment->body,
-            'status' => $comment->status->value,
-            'pending' => $comment->isPending(),
+            // A deleted account's placeholder: the client shows "[deleted]".
+            'deleted' => $comment->isOrphaned(),
+            'author' => $comment->isOrphaned() ? null : $comment->authorName(),
+            'body' => $comment->isOrphaned() ? null : $comment->body,
+            'status' => $status->value,
+            'pending' => $status === Status::Pending,
             'edited' => $comment->isEdited(),
             'pinned' => $comment->isPinned(),
             'created_at' => $comment->created_at?->toIso8601String(),
@@ -71,6 +82,7 @@ final class Presenter
     public function review(Review $review, ?Actor $actor): array
     {
         $stats = $review->matrixStats();
+        $status = $this->status($review, $actor);
 
         return [
             'id' => $review->getKey(),
@@ -78,13 +90,22 @@ final class Presenter
             'title' => $review->title,
             'body' => $review->body,
             'rating' => $review->rating,
-            'status' => $review->status->value,
-            'pending' => $review->isPending(),
+            'status' => $status->value,
+            'pending' => $status === Status::Pending,
             'edited' => $review->isEdited(),
             'created_at' => $review->created_at?->toIso8601String(),
             'helpful' => $stats->reaction('helpful'),
             'my_reaction' => $review->getAttribute('matrix_reaction'),
             'mine' => $actor !== null && $review->isWrittenBy($actor),
         ];
+    }
+
+    /**
+     * Spam looks pending to its author: telling a spammer they were caught
+     * only teaches them to rephrase.
+     */
+    private function status(Comment|Review $content, ?Actor $actor): Status
+    {
+        return $content->status === Status::Spam && ! $this->matrix->isModerator($actor, $content) ? Status::Pending : $content->status;
     }
 }

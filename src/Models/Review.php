@@ -38,8 +38,9 @@ class Review extends Model implements Engageable, Moderatable
     {
         $sync = fn (Review $review) => Matrix::reviewsChanged($review);
 
-        static::saved(function (Review $review) use ($sync) {
-            if (($review->wasRecentlyCreated && $review->getChanges() === []) || $review->wasChanged(['status', 'rating'])) {
+        static::created(fn (Review $review) => Matrix::reviewsChanged($review, created: true));
+        static::updated(function (Review $review) use ($sync) {
+            if ($review->wasChanged(['status', 'rating'])) {
                 $sync($review);
             }
         });

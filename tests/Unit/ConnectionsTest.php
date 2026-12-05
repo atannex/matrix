@@ -3,7 +3,9 @@
 namespace Atannex\Matrix\Tests\Unit;
 
 use Atannex\Matrix\Support\Connections;
+use Atannex\Matrix\Tests\Fixtures\Good;
 use Atannex\Matrix\Tests\TestCase;
+use InvalidArgumentException;
 
 class ConnectionsTest extends TestCase
 {
@@ -26,5 +28,19 @@ class ConnectionsTest extends TestCase
 
         $this->assertSame([null], Connections::all());
         $this->assertNull(Connections::for('App\\Models\\Anything'));
+    }
+
+    public function test_an_items_connection_missing_from_the_list_is_refused(): void
+    {
+        config([
+            'database.connections.shop' => ['driver' => 'mysql', 'host' => 'db', 'port' => 3306, 'database' => 'atannex_shop'],
+            'matrix.follow_subject_connection' => true,
+            'matrix.connections' => [],
+        ]);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('[shop]');
+
+        Connections::for(Good::class);
     }
 }

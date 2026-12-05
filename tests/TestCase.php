@@ -5,6 +5,7 @@ namespace Atannex\Matrix\Tests;
 use Atannex\Matrix\Actor;
 use Atannex\Matrix\Facades\Matrix;
 use Atannex\Matrix\MatrixServiceProvider;
+use Atannex\Matrix\Support\Connections;
 use Atannex\Matrix\Tests\Fixtures\Article;
 use Atannex\Matrix\Tests\Fixtures\User;
 use Illuminate\Database\Schema\Blueprint;
@@ -31,6 +32,7 @@ abstract class TestCase extends Orchestra
     {
         parent::setUp();
 
+        Connections::flush(); // resolved per process; each test has its own configuration
         Matrix::moderatorsUsing(fn (User $user) => (bool) $user->moderator);
     }
 

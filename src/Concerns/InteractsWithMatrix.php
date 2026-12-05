@@ -14,8 +14,9 @@ use Carbon\CarbonInterface;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\MorphMany;
-use Illuminate\Database\Query\Builder as QueryBuilder;
+use Illuminate\Database\Query\Grammars\Grammar;
 use InvalidArgumentException;
+use LogicException;
 
 /**
  * Makes a model engageable. Implement Atannex\Matrix\Contracts\Engageable
@@ -219,7 +220,7 @@ trait InteractsWithMatrix
         $this->selectAllColumns($query);
 
         return $query
-            ->addSelect(['matrix_trending' => static::matrixScoreSince($since ?? now()->subDays(7)->startOfDay(), $weights)])
+            ->addSelect(['matrix_trending' => static::matrixScoreSince($since ?? now()->subDays(6)->startOfDay(), $weights)])
             ->orderByDesc('matrix_trending');
     }
 
@@ -231,33 +232,50 @@ trait InteractsWithMatrix
      */
     public function scopeWhereEngagedBy(Builder $query, Actor $actor, string $signal, array $where = []): Builder
     {
-        $model = new (config("matrix.models.{$signal}"));
-        $table = $model->getTable();
+        $rows = app(Matrix::class)->signal($signal)->newQuery($this->getMorphClass())
+            ->where('engageable_type', $this->getMorphClass())
+            ->where('actor_key', $actor->key)
+            ->where($where);
 
-        return $query->whereExists(fn (QueryBuilder $q) => $q
-            ->selectRaw('1')
-            ->from($table)
-            ->whereColumn("{$table}.engageable_id", $this->qualifyColumn($this->getKeyName()))
-            ->where("{$table}.engageable_type", $this->getMorphClass())
-            ->where("{$table}.actor_key", $actor->key)
-            ->where(fn (QueryBuilder $w) => collect($where)->each(fn ($value, $column) => $w->where("{$table}.{$column}", $value))));
+        // One statement cannot read two databases: fetch the ids first.
+        if (Connections::target($rows->getModel()->getConnectionName()) !== Connections::target($query->getModel()->getConnectionName())) {
+            return $query->whereIn($this->qualifyColumn($this->getKeyName()), $rows->pluck('engageable_id'));
+        }
+
+        return $query->whereExists($rows->whereColumn('engageable_id', $this->qualifyColumn($this->getKeyName()))->selectRaw('1')->toBase());
     }
 
     /**
-     * The actor's reaction type as a "matrix_reaction" column.
+     * The actor's reaction type as a "matrix_reaction" attribute: a column of
+     * the query, or, when reactions live on another database, filled in by a
+     * second query once the models are loaded.
      */
     public function scopeWithReactionOf(Builder $query, Actor $actor): Builder
     {
-        $model = new (config('matrix.models.reaction'));
-
-        $this->selectAllColumns($query);
-
-        return $query->addSelect(['matrix_reaction' => $model->newQuery()
-            ->select('type')
-            ->whereColumn('engageable_id', $this->qualifyColumn($this->getKeyName()))
+        $reactions = app(Matrix::class)->signal('reaction')->newQuery($this->getMorphClass())
             ->where('engageable_type', $this->getMorphClass())
-            ->where('actor_key', $actor->key)
-            ->limit(1)]);
+            ->where('actor_key', $actor->key);
+
+        if (Connections::target($reactions->getConnection()->getName()) === Connections::target($query->getConnection()->getName())) {
+            $this->selectAllColumns($query);
+
+            return $query->addSelect(['matrix_reaction' => $reactions
+                ->select('type')
+                ->whereColumn('engageable_id', $this->qualifyColumn($this->getKeyName()))
+                ->limit(1)]);
+        }
+
+        if (! method_exists($query, 'afterQuery')) {
+            throw new LogicException('withReactionOf() across databases needs a Laravel version with Builder::afterQuery().');
+        }
+
+        return $query->afterQuery(function ($models) use ($reactions) {
+            $models = collect($models)->filter(fn ($model) => $model instanceof Model);
+            $types = $models->isEmpty() ? collect() : (clone $reactions)->whereIn('engageable_id', $models->map->getKey()->all())->pluck('type', 'engageable_id');
+
+            // Synced, so the attribute is not taken for a change to save.
+            $models->each(fn (Model $model) => $model->setRawAttributes(['matrix_reaction' => $types->get($model->getKey())] + $model->getAttributes(), true));
+        });
     }
 
     /*
@@ -272,10 +290,10 @@ trait InteractsWithMatrix
     public static function matrixMetric(string $metric): Builder
     {
         $model = new static;
-        $counter = new (config('matrix.models.counter'));
-        $value = $counter->getConnection()->getQueryGrammar()->wrap('value');
+        $query = static::totalsQuery('counter');
+        $value = $query->getGrammar()->wrap('value');
 
-        return $counter->newQuery()
+        return $query
             ->selectRaw("coalesce(max({$value}), 0)")
             ->whereColumn('engageable_id', $model->qualifyColumn($model->getKeyName()))
             ->where('engageable_type', $model->getMorphClass())
@@ -297,20 +315,13 @@ trait InteractsWithMatrix
         }
 
         $model = new static;
-        $counter = new (config('matrix.models.counter'));
-        $grammar = $counter->getConnection()->getQueryGrammar();
-        $cases = implode(' ', array_fill(0, count($weights), 'when ? then ?'));
-        $bindings = [];
+        $query = static::totalsQuery('counter');
 
-        foreach ($weights as $metric => $weight) {
-            array_push($bindings, $metric, $weight);
-        }
-
-        return $counter->newQuery()
+        return $query
             ->whereColumn('engageable_id', $model->qualifyColumn($model->getKeyName()))
             ->where('engageable_type', $model->getMorphClass())
             ->whereIn('metric', array_keys($weights))
-            ->selectRaw('coalesce(sum('.$grammar->wrap('value').' * case '.$grammar->wrap('metric')." {$cases} else 0 end), 0)", $bindings);
+            ->selectRaw(...static::weighted($query->getGrammar(), $weights));
     }
 
     /**
@@ -320,14 +331,14 @@ trait InteractsWithMatrix
     public static function matrixAverageRating(?string $dimension = null): Builder
     {
         $model = new static;
-        $counter = new (config('matrix.models.counter'));
-        $grammar = $counter->getConnection()->getQueryGrammar();
+        $query = static::totalsQuery('counter');
+        $grammar = $query->getGrammar();
         [$value, $metric] = [$grammar->wrap('value'), $grammar->wrap('metric')];
         [$count, $sum] = $dimension === null || $dimension === 'overall'
             ? ['ratings', 'ratings_sum']
             : ["ratings:{$dimension}", "ratings_sum:{$dimension}"];
 
-        return $counter->newQuery()
+        return $query
             ->selectRaw(
                 "coalesce(max(case when {$metric} = ? then {$value} end) * 1.0 / nullif(max(case when {$metric} = ? then {$value} end), 0), 0)",
                 [$sum, $count],
@@ -342,9 +353,9 @@ trait InteractsWithMatrix
      */
     public static function matrixMetricSince(string $metric, CarbonInterface $since): Builder
     {
-        $value = (new (config('matrix.models.daily')))->getConnection()->getQueryGrammar()->wrap('value');
+        $query = static::dailyQuery($metric, $since);
 
-        return static::dailyQuery($metric, $since)->selectRaw("coalesce(sum({$value}), 0)");
+        return $query->selectRaw('coalesce(sum('.$query->getGrammar()->wrap('value').'), 0)');
     }
 
     /**
@@ -360,17 +371,11 @@ trait InteractsWithMatrix
             throw new InvalidArgumentException('Trending needs at least one weighted metric.');
         }
 
-        $grammar = (new (config('matrix.models.daily')))->getConnection()->getQueryGrammar();
-        $cases = implode(' ', array_fill(0, count($weights), 'when ? then ?'));
-        $bindings = [];
+        $query = static::dailyQuery(null, $since);
 
-        foreach ($weights as $metric => $weight) {
-            array_push($bindings, $metric, $weight);
-        }
-
-        return static::dailyQuery(null, $since)
+        return $query
             ->whereIn('metric', array_keys($weights))
-            ->selectRaw('coalesce(sum('.$grammar->wrap('value').' * case '.$grammar->wrap('metric')." {$cases} else 0 end), 0)", $bindings);
+            ->selectRaw(...static::weighted($query->getGrammar(), $weights));
     }
 
     public static function matrixAlias(string $metric): string
@@ -381,13 +386,38 @@ trait InteractsWithMatrix
     private static function dailyQuery(?string $metric, CarbonInterface $since): Builder
     {
         $model = new static;
-        $daily = new (config('matrix.models.daily'));
 
-        return $daily->newQuery()
+        // Rollup rows are keyed by the application's dates.
+        return static::totalsQuery('daily')
             ->whereColumn('engageable_id', $model->qualifyColumn($model->getKeyName()))
             ->where('engageable_type', $model->getMorphClass())
             ->when($metric, fn (Builder $q) => $q->where('metric', $metric))
-            ->where('day', '>=', $since->toDateString());
+            ->where('day', '>=', $since->copy()->setTimezone(config('app.timezone'))->toDateString());
+    }
+
+    /** Totals ("counter" or "daily") on the connection that holds this model's engagement. */
+    private static function totalsQuery(string $key): Builder
+    {
+        return config("matrix.models.{$key}")::on(Connections::for((new static)->getMorphClass()));
+    }
+
+    /**
+     * Select SQL and bindings for the weighted sum of metrics (weights cast
+     * to decimal so every database takes fractional ones).
+     *
+     * @param  array<string, int|float>  $weights
+     * @return array{0: string, 1: list<mixed>}
+     */
+    private static function weighted(Grammar $grammar, array $weights): array
+    {
+        $cases = implode(' ', array_fill(0, count($weights), 'when ? then cast(? as decimal(16,6))'));
+        $bindings = [];
+
+        foreach ($weights as $metric => $weight) {
+            array_push($bindings, $metric, $weight);
+        }
+
+        return ['coalesce(sum('.$grammar->wrap('value').' * case '.$grammar->wrap('metric')." {$cases} else 0 end), 0)", $bindings];
     }
 
     /**

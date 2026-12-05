@@ -86,8 +86,17 @@ final class Throttle
     {
         return array_filter([
             'actor' => "matrix:{$action}:{$actor->key}",
-            'ip' => $actor->ipAddress ? "matrix:{$action}:ip:{$actor->ipAddress}" : null,
+            'ip' => $actor->ipAddress ? "matrix:{$action}:ip:{$this->network($actor->ipAddress)}" : null,
         ]);
+    }
+
+    /**
+     * An IPv4 address as is; an IPv6 address by its /64, which is what one
+     * subscriber gets and can rotate through freely.
+     */
+    private function network(string $ip): string
+    {
+        return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) ? inet_ntop(substr((string) inet_pton($ip), 0, 8).str_repeat("\0", 8)).'/64' : $ip;
     }
 
     /**

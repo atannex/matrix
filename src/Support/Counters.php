@@ -8,7 +8,7 @@ use Atannex\Matrix\Signals\Registry;
 use Atannex\Matrix\Signals\Signal;
 use Atannex\Matrix\Stats;
 use Carbon\CarbonInterface;
-use Illuminate\Database\ConnectionInterface;
+use Illuminate\Database\Connection;
 use Illuminate\Database\DatabaseManager;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Query\Builder;
@@ -201,29 +201,66 @@ final class Counters
     }
 
     /**
-     * Recount every item that has engagement (fixes any drift).
+     * Recount every item that has engagement or totals (fixes any drift),
+     * a page of items at a time.
      *
+     * @param  (callable(array{type: string, id: int|string}): void)|null  $progress
      * @return int items recounted
      */
-    public function rebuild(?string $type = null, ?callable $progress = null): int
+    public function rebuild(?string $type = null, ?callable $progress = null, int $page = 500): int
     {
-        $items = collect();
+        $queries = [];
 
         foreach ($this->signals->all() as $signal) {
-            $items = $items->merge($signal->subjects($type));
-        }
-
-        $items = $items->unique(fn (array $item) => $item['type'].'|'.$item['id'])->values();
-
-        foreach ($items as $item) {
-            $this->recountKey($item['type'], $item['id']);
-
-            if ($progress) {
-                $progress($item);
+            foreach ($signal->subjects($type) as $query) {
+                /** @var Connection $connection */
+                $connection = $query->getConnection();
+                $queries[$connection->getName()][] = $query;
             }
         }
 
-        return $items->count();
+        // Items whose rows are all gone still have totals to clear.
+        foreach ($this->connectionsFor($type) as $name) {
+            $connection = $this->db->connection($name);
+            $queries[$connection->getName()][] = $connection->table($this->table('counter'))
+                ->when($type, fn (Builder $q) => $q->where('engageable_type', $type))
+                ->select(['engageable_type', 'engageable_id']);
+        }
+
+        $count = 0;
+
+        foreach ($queries as $name => $selects) {
+            $subjects = array_shift($selects);
+
+            foreach ($selects as $select) {
+                $subjects->union($select);
+            }
+
+            $last = null;
+
+            do {
+                // Keyset paging: recounting deletes counter rows, which would shift offsets.
+                $items = $this->db->connection($name)->query()->fromSub($subjects, 'subjects')
+                    ->when($last, fn (Builder $q) => $q->where(fn (Builder $q) => $q
+                        ->where('engageable_type', '>', $last->engageable_type)
+                        ->orWhere(fn (Builder $q) => $q->where('engageable_type', $last->engageable_type)->where('engageable_id', '>', $last->engageable_id))))
+                    ->orderBy('engageable_type')
+                    ->orderBy('engageable_id')
+                    ->limit($page)
+                    ->get();
+
+                foreach ($items as $last) {
+                    $this->recountKey($last->engageable_type, $last->engageable_id);
+                    $count++;
+
+                    if ($progress) {
+                        $progress(['type' => $last->engageable_type, 'id' => $last->engageable_id]);
+                    }
+                }
+            } while ($items->count() === $page);
+        }
+
+        return $count;
     }
 
     /**
@@ -231,8 +268,18 @@ final class Counters
      */
     public function forget(string $type, int|string $id): void
     {
-        foreach (['counter', 'daily'] as $table) {
-            $this->query($table, $type)->where('engageable_type', $type)->where('engageable_id', $id)->delete();
+        $this->forgetMany($type, [$id]);
+    }
+
+    /**
+     * @param  array<int, int|string>  $ids
+     */
+    public function forgetMany(string $type, array $ids): void
+    {
+        foreach (array_chunk($ids, 500) as $chunk) {
+            foreach (['counter', 'daily'] as $table) {
+                $this->query($table, $type)->where('engageable_type', $type)->whereIn('engageable_id', $chunk)->delete();
+            }
         }
     }
 
@@ -395,7 +442,8 @@ final class Counters
             ->selectRaw('engageable_id, sum(value) as total')
             ->orderByDesc('total')
             ->limit($limit)
-            ->get();
+            ->get()
+            ->each(fn (object $row) => $row->total = (int) $row->total);
     }
 
     /*
@@ -415,7 +463,7 @@ final class Counters
         return $this->connection($type)->table($this->table($key));
     }
 
-    public function connection(?string $type = null): ConnectionInterface
+    public function connection(?string $type = null): Connection
     {
         return $this->db->connection(Connections::for($type));
     }

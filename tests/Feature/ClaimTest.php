@@ -9,6 +9,8 @@ use Atannex\Matrix\Models\Comment;
 use Atannex\Matrix\Models\View;
 use Atannex\Matrix\Tests\TestCase;
 use Illuminate\Auth\Events\Login;
+use Illuminate\Auth\GenericUser;
+use Illuminate\Support\Facades\Cookie;
 use Illuminate\Support\Str;
 
 class ClaimTest extends TestCase
@@ -55,5 +57,23 @@ class ClaimTest extends TestCase
         event(new Login('web', $user, false));
 
         $this->assertTrue($article->matrix(Actor::forUser($user))->liked());
+    }
+
+    public function test_sign_ins_elsewhere_or_without_the_cookie_claim_nothing(): void
+    {
+        $article = $this->article();
+        $browser = (string) Str::uuid();
+        $article->matrix(Actor::guest($browser))->like();
+        $user = $this->user('Bo');
+
+        event(new Login('web', $user, false));
+        $this->assertSame([], Cookie::getQueuedCookies(), 'Signing in does not mint a guest cookie.');
+
+        $this->app['request']->cookies->set(config('matrix.cookie.name'), $browser);
+        event(new Login('admin', $user, false));
+        event(new Login('web', new GenericUser(['id' => $user->id]), false));
+
+        $this->assertFalse($article->matrix(Actor::forUser($user))->liked());
+        $this->assertTrue($article->matrix(Actor::guest($browser))->liked());
     }
 }

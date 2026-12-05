@@ -58,7 +58,7 @@ class ReportSignal extends Signal
         }
 
         // Moderators deal with content directly; anyone else needs the item open.
-        if (! ($item instanceof Moderatable && $this->matrix()->isModerator($actor))) {
+        if (! ($item instanceof Moderatable && $this->matrix()->isModerator($actor, $item))) {
             $this->guardReportable($item, $actor);
         }
 
@@ -98,7 +98,7 @@ class ReportSignal extends Signal
      */
     public function resolve(Report $report, Actor $moderator, ReportStatus $status = ReportStatus::Resolved, ?string $resolution = null): Report
     {
-        if (! $this->matrix()->isModerator($moderator)) {
+        if (! $this->matrix()->isModerator($moderator, $report->engageable)) {
             throw EngagementRefused::forbidden();
         }
 

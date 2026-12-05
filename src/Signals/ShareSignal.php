@@ -53,12 +53,13 @@ class ShareSignal extends Signal
             return null;
         }
 
-        $share = $this->newQuery($item)->firstOrNew($this->subjectKey($item) + ['actor_key' => $actor->key, 'platform' => $platform]);
+        $share = $this->newQuery($item)->createOrFirst(
+            $this->subjectKey($item) + ['actor_key' => $actor->key, 'platform' => $platform],
+            [...$actor->attributes(['session_id', 'user_agent']), 'share_count' => 1],
+        );
 
-        if ($share->exists) {
+        if (! $share->wasRecentlyCreated) {
             $share->increment('share_count');
-        } else {
-            $share->fill([...$actor->attributes(['session_id', 'user_agent']), 'share_count' => 1])->save();
         }
 
         $this->counters()->increment($item, ['shares' => 1, "shares.{$platform}" => 1]);

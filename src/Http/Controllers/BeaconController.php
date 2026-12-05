@@ -7,6 +7,8 @@ namespace Atannex\Matrix\Http\Controllers;
 use Atannex\Matrix\Contracts\Engageable;
 use Atannex\Matrix\Contracts\ResolvesClickTargets;
 use Atannex\Matrix\Matrix;
+use Atannex\Matrix\Signals\ReadSignal;
+use Atannex\Matrix\Subject;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Routing\Controller;
@@ -21,10 +23,10 @@ final class BeaconController extends Controller
 {
     public function view(Request $request, Matrix $matrix): Response
     {
-        return $this->guard($request, ['token' => ['required', 'string', 'max:512']], fn () => $this->track(
+        return $this->guard($request, ['token' => ['required', 'string', 'max:512']], fn (array $data) => $this->track(
             $matrix,
-            $matrix->tokens()->resolve($request->string('token')->toString()),
-            fn ($subject) => $subject->view(),
+            fn () => $matrix->tokens()->resolve((string) $data['token']),
+            fn (Subject $subject) => $subject->view(),
         ));
     }
 
@@ -38,8 +40,8 @@ final class BeaconController extends Controller
 
         return $this->guard($request, $rules, fn (array $data) => $this->track(
             $matrix,
-            $matrix->tokens()->resolve((string) $data['token']),
-            fn ($subject) => $subject->read((int) $data['seconds'], (bool) ($data['first'] ?? true)),
+            fn () => $matrix->tokens()->resolve((string) $data['token']),
+            fn (Subject $subject) => $matrix->signal(ReadSignal::class)->report($subject->item(), $subject->actor(), (int) $data['seconds'], (bool) ($data['first'] ?? false)),
         ));
     }
 
@@ -54,20 +56,21 @@ final class BeaconController extends Controller
             'url' => ['required_without:token', 'nullable', 'string', 'max:2048'],
             'placement' => ['nullable', 'string', 'max:80', 'regex:/^[A-Za-z0-9 _\-:.\/]+$/'],
             'page' => ['nullable', 'string', 'max:255'],
+            // document.referrer's host: the beacon's own Referer is always this site.
+            'referrer' => ['nullable', 'string', 'max:255', 'regex:/^[A-Za-z0-9.\-]+$/'],
         ];
 
-        return $this->guard($request, $rules, function (array $data) use ($request, $matrix) {
-            $referrer = parse_url((string) $request->headers->get('referer'), PHP_URL_HOST);
+        return $this->guard($request, $rules, function (array $data) use ($matrix) {
             $page = isset($data['page']) ? parse_url((string) $data['page'], PHP_URL_PATH) : null;
 
             $context = [
                 'placement' => $data['placement'] ?? null,
                 // Path only: query strings can carry personal data.
                 'page' => is_string($page) && $page !== '' ? mb_substr($page, 0, 255) : null,
-                'referrer_host' => is_string($referrer) ? $referrer : null,
+                'referrer_host' => $data['referrer'] ?? null,
             ];
 
-            return $this->track($matrix, $this->clickTarget($matrix, $data), fn ($subject) => $subject->click($context));
+            return $this->track($matrix, fn () => $this->clickTarget($matrix, $data), fn (Subject $subject) => $subject->click($context));
         });
     }
 
@@ -97,16 +100,24 @@ final class BeaconController extends Controller
         return $validator->fails() ? response()->noContent(422) : $then($validator->validated());
     }
 
-    private function track(Matrix $matrix, ?Engageable $item, callable $record): Response
+    /**
+     * Throttled before the item is looked up, so floods cost no queries.
+     *
+     * @param  callable(): ?Engageable  $item
+     * @param  callable(Subject): mixed  $record
+     */
+    private function track(Matrix $matrix, callable $item, callable $record): Response
     {
-        if ($item === null) {
-            return response()->noContent(config('matrix.beacon.silent') ? 204 : 404);
-        }
-
         $actor = $matrix->actor();
 
         if (! $matrix->throttle()->attempt('beacon', $actor)) {
             return response()->noContent(429);
+        }
+
+        $item = $item();
+
+        if ($item === null) {
+            return response()->noContent(config('matrix.beacon.silent') ? 204 : 404);
         }
 
         $record($matrix->for($item, $actor));

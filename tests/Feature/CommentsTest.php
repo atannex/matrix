@@ -6,6 +6,7 @@ use Atannex\Matrix\Author;
 use Atannex\Matrix\Enums\Status;
 use Atannex\Matrix\Events\Commented;
 use Atannex\Matrix\Events\Moderated;
+use Atannex\Matrix\Models\DailyCounter;
 use Atannex\Matrix\Exceptions\EngagementRefused;
 use Atannex\Matrix\Facades\Matrix;
 use Atannex\Matrix\Models\Comment;
@@ -82,6 +83,18 @@ class CommentsTest extends TestCase
         $article->matrix($actor)->comment('Same words');
     }
 
+    public function test_saving_a_comment_again_does_not_count_it_again(): void
+    {
+        $article = $this->article();
+        $comment = $article->matrix($this->account())->comment('Counted once');
+
+        $comment->save();
+        $comment->save();
+
+        $this->assertSame(1, (int) DailyCounter::query()->metric('comments')->sum('value'));
+        $this->assertSame(1, $article->matrixStats()->comments);
+    }
+
     public function test_moderation_updates_totals_and_announces_it(): void
     {
         Event::fake([Moderated::class, Commented::class]);
@@ -90,10 +103,11 @@ class CommentsTest extends TestCase
 
         $this->assertSame(0, $article->matrixStats()->comments);
 
-        Matrix::moderate($comment, Status::Approved, $this->account($this->user('Mod', moderator: true)));
+        $moderator = $this->account($this->user('Mod', moderator: true));
+        Matrix::moderate($comment, Status::Approved, $moderator);
 
         $this->assertSame(1, $article->matrixStats()->comments);
-        Event::assertDispatched(Moderated::class, fn (Moderated $e) => $e->context['from'] === Status::Pending && $e->context['to'] === Status::Approved);
+        Event::assertDispatched(Moderated::class, fn (Moderated $e) => $e->context['from'] === Status::Pending && $e->context['to'] === Status::Approved && $e->actor->is($moderator));
         Event::assertDispatched(Commented::class);
 
         $this->expectException(EngagementRefused::class);

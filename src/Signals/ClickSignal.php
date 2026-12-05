@@ -7,10 +7,12 @@ namespace Atannex\Matrix\Signals;
 use Atannex\Matrix\Actor;
 use Atannex\Matrix\Events\Clicked;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Cache;
 
 /**
  * Click-throughs: someone opening the item from a listing. Repeat clicks by
- * the same actor inside "signals.click.debounce" seconds count once. Raw
+ * the same actor inside "signals.click.debounce" seconds count once.
+ * Placements listed in "signals.click.placements" are also counted apart. Raw
  * rows are pruned, so the total is counter-only.
  *
  * Metrics: clicks, clicks.{placement}.
@@ -41,12 +43,10 @@ class ClickSignal extends Signal
             return false;
         }
 
-        $recent = $this->about($item)
-            ->where('actor_key', $actor->key)
-            ->where('created_at', '>=', now()->subSeconds((int) $this->config('debounce', 10)))
-            ->exists();
+        // One click per actor per debounce window, also when two arrive at once.
+        $debounce = max(1, (int) $this->config('debounce', 10));
 
-        if ($recent) {
+        if (! Cache::add("matrix:click:{$item->getMorphClass()}:{$item->getKey()}:{$actor->key}", true, $debounce)) {
             return false;
         }
 
@@ -62,7 +62,8 @@ class ClickSignal extends Signal
 
         $amounts = ['clicks' => 1];
 
-        if ($placement !== null && preg_match('/^[A-Za-z0-9_\-]{1,40}$/', $placement)) {
+        // Only configured placements get a metric of their own, so clients cannot invent metric names.
+        if ($placement !== null && in_array($placement, (array) $this->config('placements', []), true)) {
             $amounts["clicks.{$placement}"] = 1;
         }
 

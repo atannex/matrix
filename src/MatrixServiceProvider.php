@@ -29,11 +29,13 @@ use Atannex\Matrix\Support\Presenter;
 use Atannex\Matrix\Support\Throttle;
 use Atannex\Matrix\Support\Tokens;
 use Illuminate\Auth\Events\Login;
+use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Support\Facades\Route;
-use Illuminate\Support\ServiceProvider;
+use Spatie\LaravelPackageTools\Commands\InstallCommand;
+use Spatie\LaravelPackageTools\Package;
+use Spatie\LaravelPackageTools\PackageServiceProvider;
 
-class MatrixServiceProvider extends ServiceProvider
+class MatrixServiceProvider extends PackageServiceProvider
 {
     /**
      * The built-in signals, in recount order.
@@ -54,10 +56,27 @@ class MatrixServiceProvider extends ServiceProvider
         ReportSignal::class,
     ];
 
-    public function register(): void
+    public function configurePackage(Package $package): void
     {
-        $this->mergeConfigFrom(__DIR__.'/../config/matrix.php', 'matrix');
+        $package
+            ->name('matrix')
+            ->hasConfigFile()
+            ->hasRoute('matrix')
+            ->hasCommands([
+                RecountCommand::class,
+                StatsCommand::class,
+                SignalsCommand::class,
+                PruneCommand::class,
+            ])
+            ->hasInstallCommand(fn (InstallCommand $command) => $command
+                ->publishConfigFile()
+                ->publish('js')
+                ->askToRunMigrations()
+                ->askToStarRepoOnGitHub('atannex/matrix'));
+    }
 
+    public function packageRegistered(): void
+    {
         $this->app->singleton(Registry::class, fn () => new Registry(array_map(fn (string $class) => new $class, self::SIGNALS)));
         $this->app->singleton(Counters::class);
         $this->app->singleton(Moderation::class);
@@ -73,34 +92,22 @@ class MatrixServiceProvider extends ServiceProvider
         }
     }
 
-    public function boot(): void
+    public function packageBooted(): void
     {
+        // Migrations run from the package and publish under their own names:
+        // package tools would publish them with new timestamps, and the same
+        // migration would then run twice under two names.
         $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
 
-        if (config('matrix.routes.enabled', true)) {
-            Route::prefix((string) config('matrix.routes.prefix', 'matrix'))
-                ->name((string) config('matrix.routes.name', 'matrix.'))
-                ->middleware((array) config('matrix.routes.middleware', ['web']))
-                ->group(__DIR__.'/../routes/matrix.php');
+        if ($this->app->runningInConsole()) {
+            $this->publishes([__DIR__.'/../database/migrations' => database_path('migrations')], 'matrix-migrations');
+            $this->publishes([__DIR__.'/../resources/js/matrix.js' => resource_path('js/vendor/matrix.js')], 'matrix-js');
         }
 
         $this->forgetDeletedUsers();
 
         if (config('matrix.claim_on_login', true)) {
-            $this->app['events']->listen(Login::class, ClaimGuestActivity::class);
-        }
-
-        if ($this->app->runningInConsole()) {
-            $this->publishes([__DIR__.'/../config/matrix.php' => config_path('matrix.php')], 'matrix-config');
-            $this->publishes([__DIR__.'/../database/migrations' => database_path('migrations')], 'matrix-migrations');
-            $this->publishes([__DIR__.'/../resources/js/matrix.js' => resource_path('js/vendor/matrix.js')], 'matrix-js');
-
-            $this->commands([
-                RecountCommand::class,
-                StatsCommand::class,
-                SignalsCommand::class,
-                PruneCommand::class,
-            ]);
+            $this->app->make(Dispatcher::class)->listen(Login::class, ClaimGuestActivity::class);
         }
     }
 
@@ -116,7 +123,7 @@ class MatrixServiceProvider extends ServiceProvider
             return;
         }
 
-        $this->app['events']->listen("eloquent.deleting: {$model}", function (Model $user) {
+        $this->app->make(Dispatcher::class)->listen("eloquent.deleting: {$model}", function (Model $user) {
             $soft = method_exists($user, 'isForceDeleting') && ! $user->isForceDeleting();
 
             if (! $soft && config('matrix.cleanup_on_delete', true)) {

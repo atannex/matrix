@@ -95,7 +95,7 @@ class RatingSignal extends Signal
 
         $this->refresh($item);
 
-        if ($previous === null) {
+        if ($rating->wasRecentlyCreated) {
             $suffix = $dimension === Rating::OVERALL ? '' : ':'.$dimension;
             $this->counters()->increment($item, [], ["ratings{$suffix}" => 1]);
         }

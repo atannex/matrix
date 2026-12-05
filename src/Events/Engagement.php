@@ -7,6 +7,7 @@ namespace Atannex\Matrix\Events;
 use Atannex\Matrix\Actor;
 use Atannex\Matrix\Contracts\MatrixEvent;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Queue\SerializesModels;
 
 /**
  * Base of every matrix event. $subject is the item engaged with, $actor who
@@ -14,6 +15,8 @@ use Illuminate\Database\Eloquent\Model;
  */
 abstract class Engagement implements MatrixEvent
 {
+    use SerializesModels;
+
     /**
      * @param  array<string, mixed>  $context
      */

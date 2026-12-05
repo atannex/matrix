@@ -2,6 +2,7 @@
 
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Database\Schema\ForeignIdColumnDefinition;
 use Illuminate\Support\Facades\Schema;
 
 return new class extends Migration
@@ -95,8 +96,8 @@ return new class extends Migration
             $this->subject($t);
             $this->actor($t, onUserDelete: 'cascade', userAgent: true);
             $this->author($t);
-            $t->foreignId('parent_id')->nullable()->constrained($table('comment'))->cascadeOnDelete();
-            $t->foreignId('root_id')->nullable()->constrained($table('comment'))->cascadeOnDelete();
+            $t->foreignId('parent_id')->nullable()->index()->constrained($table('comment'))->cascadeOnDelete();
+            $t->foreignId('root_id')->nullable()->index()->constrained($table('comment'))->cascadeOnDelete();
             $t->unsignedTinyInteger('depth')->default(0);
             $t->text('body');
             $t->string('status', 20)->default('approved')->index();
@@ -135,7 +136,7 @@ return new class extends Migration
             $t->string('reason', 40);
             $t->text('details')->nullable();
             $t->string('status', 20)->default('open')->index();
-            $t->foreignId('resolved_by')->nullable();
+            $this->userColumn($t, 'resolved_by')->nullable();
             $t->timestamp('resolved_at')->nullable();
             $t->string('resolution')->nullable();
             $t->timestamps();
@@ -194,13 +195,12 @@ return new class extends Migration
      */
     private function actor(Blueprint $t, string $onUserDelete, bool $session = true, bool $userAgent = false): void
     {
-        $user = $t->foreignId('user_id')->nullable();
+        // Indexed explicitly: only MySQL indexes foreign keys by itself.
+        $user = $this->userColumn($t, 'user_id')->nullable()->index();
 
         if (Schema::hasTable($this->usersTable())) {
             $user = $user->constrained($this->usersTable());
             $onUserDelete === 'cascade' ? $user->cascadeOnDelete() : $user->nullOnDelete();
-        } else {
-            $user->index();
         }
 
         $t->string('actor_key', 64)->index();
@@ -214,6 +214,19 @@ return new class extends Migration
         if ($userAgent) {
             $t->string('user_agent')->nullable();
         }
+    }
+
+    /**
+     * A column holding a user's key, typed by config('matrix.user_key'):
+     * integer (default), uuid or ulid.
+     */
+    private function userColumn(Blueprint $t, string $column): ForeignIdColumnDefinition
+    {
+        return match (config('matrix.user_key', 'integer')) {
+            'uuid' => $t->foreignUuid($column),
+            'ulid' => $t->foreignUlid($column),
+            default => $t->foreignId($column),
+        };
     }
 
     /**

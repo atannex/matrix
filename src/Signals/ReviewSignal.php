@@ -17,6 +17,7 @@ use Atannex\Matrix\Support\Moderation;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Validation\ValidationException;
 
 /**
@@ -101,27 +102,35 @@ class ReviewSignal extends Signal
             (new RatingSignal)->validate($rating, field: 'rating');
         }
 
-        if ($existing = $this->current($item, $actor)) {
-            if (! $existing->withinEditWindow()) {
-                throw ValidationException::withMessages(['body' => __('You have already reviewed this.')]);
+        // One review per actor and item, also when the form is sent twice at once.
+        $lock = Cache::lock("matrix:review:{$item->getMorphClass()}:{$item->getKey()}:{$actor->key}", 10);
+
+        $review = $lock->block(5, function () use ($item, $actor, $body, $rating, $title, $guest, $meta) {
+            if ($existing = $this->current($item, $actor)) {
+                if (! $existing->withinEditWindow()) {
+                    throw ValidationException::withMessages(['body' => __('You have already reviewed this.')]);
+                }
+
+                return $this->edit($existing, $actor, $body, $rating, $title, $meta === [] ? null : $meta);
             }
 
-            return $this->edit($existing, $actor, $body, $rating, $title, $meta);
+            $body = trim($body);
+
+            return $this->newQuery($item)->create([
+                ...$this->subjectKey($item),
+                ...$actor->attributes(['session_id', 'user_agent'], fullIp: true),
+                ...($actor->isGuest() ? $guest->attributes() : []),
+                'title' => $this->title($title),
+                'body' => $body,
+                'rating' => $rating,
+                'meta' => $meta === [] ? null : $meta,
+                'status' => $this->moderation()->verdict('review', $actor, $body),
+            ]);
+        });
+
+        if (! $review->wasRecentlyCreated) {
+            return $review;
         }
-
-        $body = trim($body);
-
-        /** @var Review $review */
-        $review = $this->newQuery($item)->create([
-            ...$this->subjectKey($item),
-            ...$actor->attributes(['session_id', 'user_agent'], fullIp: true),
-            ...($actor->isGuest() ? $guest->attributes() : []),
-            'title' => $this->title($title),
-            'body' => $body,
-            'rating' => $rating,
-            'meta' => $meta === [] ? null : $meta,
-            'status' => $this->moderation()->verdict('review', $actor, $body),
-        ]);
 
         $this->matrix()->dispatch(new Reviewed($item, $actor, $review, ['updated' => false]));
 
@@ -129,6 +138,8 @@ class ReviewSignal extends Signal
     }
 
     /**
+     * Change a review. A null rating, title or meta keeps what it has.
+     *
      * @param  array<string, mixed>|null  $meta
      */
     public function edit(Review $review, Actor $actor, string $body, ?int $rating = null, ?string $title = null, ?array $meta = null): Review
@@ -142,13 +153,15 @@ class ReviewSignal extends Signal
         $body = trim($body);
         $status = $this->moderation()->verdict('review', $actor, $body);
 
-        $review->forceFill([
-            'title' => $this->title($title),
-            'body' => $body,
+        $review->forceFill(array_filter([
+            'title' => $title === null ? null : $this->title($title),
             'rating' => $rating,
+            'meta' => $meta,
+        ], fn ($value) => $value !== null) + [
+            'body' => $body,
             'edited_at' => now(),
             'status' => $moderator || $status === Status::Approved ? $review->status : $status,
-        ] + ($meta === null ? [] : ['meta' => $meta]))->save();
+        ])->save();
 
         if ($subject = $review->engageable) {
             $this->matrix()->dispatch(new Reviewed($subject, $actor, $review, ['updated' => true]));

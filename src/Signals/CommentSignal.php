@@ -20,6 +20,7 @@ use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
 /**
@@ -47,7 +48,9 @@ class CommentSignal extends Signal
 
     public function recount(string $type, int|string $id): array
     {
-        $count = $this->base($type)->where('engageable_type', $type)->where('engageable_id', $id)->where('status', Status::Approved->value)->count();
+        $count = $this->base($type)->where('engageable_type', $type)->where('engageable_id', $id)->where('status', Status::Approved->value)
+            ->where('actor_key', 'not like', Comment::ORPHANED.'%') // "_" matches itself too; user_ and guest_ keys never start "deleted"
+            ->count();
 
         return $count > 0 ? ['comments' => $count] : [];
     }
@@ -106,9 +109,12 @@ class CommentSignal extends Signal
             ->get();
     }
 
+    /**
+     * Comments the actor may see, without placeholders of deleted accounts.
+     */
     public function count(Model $item, ?Actor $actor): int
     {
-        return $this->visible($item, $actor)->count();
+        return $this->visible($item, $actor)->where('actor_key', 'not like', Comment::ORPHANED.'%')->count();
     }
 
     /**
@@ -263,6 +269,10 @@ class CommentSignal extends Signal
             throw ValidationException::withMessages(['body' => __('You can reply once the comment is published.')]);
         }
 
+        if ($this->maxDepth() === 0) {
+            throw ValidationException::withMessages(['body' => __('Replies are turned off.')]);
+        }
+
         // Deeper than allowed: hang the reply off the deepest allowed comment.
         while ($parent->depth >= $this->maxDepth() && $parent->parent_id !== null) {
             $parent = $parent->parent;
@@ -288,6 +298,37 @@ class CommentSignal extends Signal
         if ($duplicate) {
             throw ValidationException::withMessages(['body' => __('You already posted that.')]);
         }
+    }
+
+    /**
+     * A deleted account's comment that others replied to stays as an
+     * anonymous placeholder, so their replies keep their place; without
+     * replies it goes.
+     */
+    protected function removeAuthored(Model $comment): void
+    {
+        /** @var Comment $comment */
+        if ($comment->replyIds() === []) {
+            $comment->delete();
+
+            return;
+        }
+
+        $comment->forceFill([
+            'user_id' => null,
+            'actor_key' => Comment::ORPHANED.Str::uuid(),
+            'body' => '',
+            'guest_name' => null,
+            'guest_email' => null,
+            'session_id' => null,
+            'ip_address' => null,
+            'user_agent' => null,
+            'edited_at' => null,
+        ])->saveQuietly();
+
+        // Its likes and reports go; the item no longer counts it.
+        $this->matrix()->forgetKey($comment->getMorphClass(), $comment->getKey());
+        $this->counters()->refresh($comment->engageable_type, $comment->engageable_id, $this);
     }
 
     private function decorate(Builder|HasMany $query, ?Actor $actor): Builder|HasMany

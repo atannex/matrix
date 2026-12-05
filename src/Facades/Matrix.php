@@ -20,17 +20,21 @@ use Illuminate\Support\Facades\Facade;
  * @method static bool guard(\Illuminate\Database\Eloquent\Model $item, string $signal, \Atannex\Matrix\Actor $actor, bool $ignoreClosed = false)
  * @method static bool isModerator(?\Atannex\Matrix\Actor $actor, ?\Illuminate\Database\Eloquent\Model $content = null)
  * @method static void moderatorsUsing(?\Closure $callback)
+ * @method static void holdUsing(?\Closure $callback)
  * @method static \Illuminate\Database\Eloquent\Model moderate(\Illuminate\Database\Eloquent\Model $content, \Atannex\Matrix\Enums\Status $status, \Atannex\Matrix\Actor $moderator)
- * @method static void commentsChanged(\Atannex\Matrix\Models\Comment $comment)
- * @method static void reviewsChanged(\Atannex\Matrix\Models\Review $review)
+ * @method static void commentsChanged(\Atannex\Matrix\Models\Comment $comment, bool $created = false)
+ * @method static void reviewsChanged(\Atannex\Matrix\Models\Review $review, bool $created = false)
  * @method static int claim(string $guestKey, \Atannex\Matrix\Actor $account)
  * @method static void forget(\Illuminate\Database\Eloquent\Model $item)
+ * @method static array statesFor(iterable $items, \Atannex\Matrix\Actor|null $actor = null)
  * @method static void forgetKey(string $type, int|string $id)
+ * @method static void forgetKeys(string $type, array $ids)
  * @method static int forgetUser(\Illuminate\Contracts\Auth\Authenticatable|int|string $user)
  * @method static \Atannex\Matrix\Support\Counters counters()
  * @method static \Atannex\Matrix\Support\Throttle throttle()
  * @method static \Atannex\Matrix\Support\Tokens tokens()
  * @method static \Atannex\Matrix\Support\Moderation moderation()
+ * @method static \Atannex\Matrix\Contracts\ResolvesActors actors()
  *
  * @see \Atannex\Matrix\Matrix
  */

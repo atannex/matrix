@@ -47,14 +47,18 @@ class ViewsTest extends TestCase
         $article->matrix($actor)->read(20, first: false);
         $article->matrix($actor)->read(99999); // capped
 
+        config(['matrix.signals.click.placements' => ['hero']]);
         $this->assertTrue($article->matrix($actor)->click(['placement' => 'hero']));
         $this->assertFalse($article->matrix($actor)->click(['placement' => 'hero'])); // debounced
+        $this->assertTrue($article->matrix($this->guest())->click(['placement' => 'made-up'])); // counted, no metric of its own
 
         $stats = $article->matrixStats();
         $this->assertSame(2, $stats->reads);
         $this->assertSame(60 + 1800, $stats->read_seconds);
         $this->assertSame(930, $stats->averageReadSeconds());
         $this->assertSame(1, $stats->get('clicks.hero'));
+        $this->assertSame(2, $stats->clicks);
+        $this->assertFalse($stats->has('clicks.made-up'));
     }
 
     public function test_ip_addresses_are_anonymised(): void

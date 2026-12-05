@@ -9,6 +9,7 @@ use Atannex\Matrix\Events\Followed;
 use Atannex\Matrix\Events\Unfollowed;
 use Atannex\Matrix\Models\Follow;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\UniqueConstraintViolationException;
 
 /**
  * Following an item (an author, a topic, a story) for updates.
@@ -44,18 +45,28 @@ class FollowSignal extends Signal
         return $this->about($item)->where('actor_key', $actor->key)->exists();
     }
 
-    public function follow(Model $item, Actor $actor, bool $notify = true): Follow
+    /**
+     * Follow the item. $notify sets whether updates are wanted (new follows
+     * default to yes); null leaves an existing follow's choice alone.
+     */
+    public function follow(Model $item, Actor $actor, ?bool $notify = null): Follow
     {
         $this->matrix()->guard($item, $this->name(), $actor);
 
-        $follow = $this->newQuery($item)->updateOrCreate(
-            $this->subjectKey($item) + ['actor_key' => $actor->key],
-            ['user_id' => $actor->userId(), 'ip_address' => $actor->anonymizedIp(), 'notify' => $notify],
-        );
+        try {
+            $follow = $this->newQuery($item)->createOrFirst(
+                $this->subjectKey($item) + ['actor_key' => $actor->key],
+                ['user_id' => $actor->userId(), 'ip_address' => $actor->anonymizedIp(), 'notify' => $notify ?? true],
+            );
+        } catch (UniqueConstraintViolationException) {
+            return $this->follow($item, $actor, $notify); // created and removed by other requests meanwhile
+        }
 
         if ($follow->wasRecentlyCreated) {
             $this->counters()->increment($item, ['followers' => 1]);
             $this->matrix()->dispatch(new Followed($item, $actor, $follow));
+        } elseif ($notify !== null && $follow->notify !== $notify) {
+            $follow->update(['notify' => $notify]);
         }
 
         return $follow;

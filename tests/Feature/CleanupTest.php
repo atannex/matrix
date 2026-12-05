@@ -8,6 +8,8 @@ use Atannex\Matrix\Models\DailyCounter;
 use Atannex\Matrix\Models\Reaction;
 use Atannex\Matrix\Models\Report;
 use Atannex\Matrix\Models\Review;
+use Atannex\Matrix\Models\Share;
+use Atannex\Matrix\Models\View;
 use Atannex\Matrix\Tests\TestCase;
 
 class CleanupTest extends TestCase
@@ -79,11 +81,61 @@ class CleanupTest extends TestCase
         $this->assertSame(1, $stats->reactions);
         $this->assertSame(0, $stats->bookmarks);
         $this->assertSame(0, $stats->followers);
-        $this->assertSame(0, $stats->comments);
+        $this->assertSame(1, $stats->comments, 'The stayer\'s reply still counts; the placeholder does not.');
         $this->assertSame(0, $stats->reviews);
-        $this->assertSame(1, Reaction::query()->count(), 'Only the stayer\'s like on the article remains.');
-        $this->assertSame(0, Comment::query()->count());
+        $this->assertSame(2, Reaction::query()->count(), 'The stayer\'s likes on the article and on their reply remain.');
         $this->assertSame(0, Review::withTrashed()->count());
-        $this->assertSame(0, Counter::query()->where('engageable_type', $comment->getMorphClass())->count());
+
+        $placeholder = $comment->fresh();
+        $this->assertTrue($placeholder->isOrphaned());
+        $this->assertNull($placeholder->user_id);
+        $this->assertSame('', $placeholder->body);
+        $this->assertNull($placeholder->ip_address);
+        $this->assertSame($placeholder->id, $reply->fresh()->parent_id);
+        $this->assertFalse($placeholder->acceptsEngagement());
+        $this->assertSame(1, $article->matrix($stayer)->commentCount());
+    }
+
+    public function test_a_placeholder_goes_with_the_last_reply_to_it(): void
+    {
+        $article = $this->article();
+        $leaver = $this->user('Leaver');
+        $stayer = $this->account($this->user('Stayer'));
+
+        $alone = $article->matrix($this->account($leaver))->comment('Nobody answered this');
+        $answered = $article->matrix($this->account($leaver))->comment('Somebody answered this');
+        $reply = $article->matrix($stayer)->comment('I did', replyTo: $answered->id);
+
+        $leaver->delete();
+
+        $this->assertNull($alone->fresh(), 'Without replies there is nothing to keep it for.');
+        $this->assertTrue($answered->fresh()->isOrphaned());
+
+        $article->matrix($stayer)->deleteComment($reply->id);
+
+        $this->assertSame(0, Comment::query()->count());
+        $this->assertSame(0, $article->fresh()->matrixStats()->comments);
+    }
+
+    public function test_rows_kept_after_a_user_is_deleted_hold_nothing_personal(): void
+    {
+        $article = $this->article();
+        $leaver = $this->user('Leaver');
+        $account = $this->account($leaver);
+
+        $article->matrix($account)->view();
+        $article->matrix($account)->share('link');
+
+        $leaver->delete();
+
+        $this->assertSame(1, $article->fresh()->matrixStats()->views);
+
+        foreach ([View::query()->first(), Share::query()->first()] as $row) {
+            $this->assertNull($row->user_id);
+            $this->assertNull($row->ip_address);
+            $this->assertNull($row->user_agent);
+            $this->assertNull($row->session_id);
+            $this->assertStringStartsWith('deleted_', $row->actor_key);
+        }
     }
 }

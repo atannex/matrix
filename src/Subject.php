@@ -69,7 +69,7 @@ final class Subject
      */
     public function as(Actor $actor): self
     {
-        return new self($this->matrix, $this->item, $actor);
+        return (new self($this->matrix, $this->item, $actor))->throttledIf($this->throttleField);
     }
 
     /**
@@ -295,7 +295,9 @@ final class Subject
 
     public function editComment(int|string $id, string $body): Comment
     {
-        return $this->signal(CommentSignal::class, 'comment')->edit($this->findComment($id), $this->actor(), $body);
+        $comment = $this->findComment($id); // a missing comment costs no throttle allowance
+
+        return $this->signal(CommentSignal::class, 'comment')->edit($comment, $this->actor(), $body);
     }
 
     public function deleteComment(int|string $id): void
@@ -353,7 +355,7 @@ final class Subject
         return $this->signal(BookmarkSignal::class)->has($this->item, $this->actor(), $collection);
     }
 
-    public function follow(bool $notify = true): Follow
+    public function follow(?bool $notify = null): Follow
     {
         return $this->signal(FollowSignal::class, 'follow')->follow($this->item, $this->actor(), $notify);
     }
@@ -408,16 +410,7 @@ final class Subject
      */
     public function state(): array
     {
-        $has = fn (string $signal) => $this->supports($signal);
-
-        return [
-            'reaction' => $has('reaction') ? $this->reaction() : null,
-            'ratings' => $has('rating') ? $this->ratings() : [],
-            'review' => $has('review') ? $this->myReview()?->getKey() : null,
-            'bookmarked' => $has('bookmark') && $this->bookmarked(),
-            'following' => $has('follow') && $this->following(),
-            'reported' => $has('report') && $this->reported(),
-        ];
+        return $this->matrix->statesFor([$this->item], $this->actor())[$this->item->getMorphClass().'|'.$this->item->getKey()];
     }
 
     /*

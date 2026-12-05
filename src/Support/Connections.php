@@ -6,6 +6,7 @@ namespace Atannex\Matrix\Support;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\Relation;
+use InvalidArgumentException;
 
 /**
  * Which database holds an item's engagement.
@@ -31,7 +32,18 @@ final class Connections
             return $default;
         }
 
-        return self::$resolved[$type] ??= self::subjectConnection($type) ?? $default;
+        if (array_key_exists($type, self::$resolved)) {
+            return self::$resolved[$type];
+        }
+
+        $connection = self::subjectConnection($type) ?? $default;
+
+        // Work that spans every item (forgetting a user, claiming, rebuilds) would miss it.
+        if (! in_array(self::target($connection), array_map(self::target(...), self::all()), true)) {
+            throw new InvalidArgumentException("Engagement about [{$type}] would live on connection [{$connection}]; add it to matrix.connections.");
+        }
+
+        return self::$resolved[$type] = $connection;
     }
 
     public static function forItem(Model $item): ?string

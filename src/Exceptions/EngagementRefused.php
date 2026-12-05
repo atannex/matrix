@@ -5,11 +5,14 @@ declare(strict_types=1);
 namespace Atannex\Matrix\Exceptions;
 
 use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 
 /**
  * The actor may not send this signal to this item right now: engagement is
  * closed, the signal is not enabled for the model, guests must sign in, the
- * account is unverified, or it is not theirs to change. Renders as 403.
+ * account is unverified, or it is not theirs to change. Renders as 403, as
+ * JSON {message, reason} when the request wants JSON.
  */
 final class EngagementRefused extends AuthorizationException
 {
@@ -26,6 +29,11 @@ final class EngagementRefused extends AuthorizationException
     public function __construct(string $message, public readonly string $reason = self::FORBIDDEN)
     {
         parent::__construct($message);
+    }
+
+    public function render(Request $request): ?JsonResponse
+    {
+        return $request->expectsJson() ? new JsonResponse(['message' => $this->getMessage(), 'reason' => $this->reason], 403) : null;
     }
 
     public static function closed(string $signal): self

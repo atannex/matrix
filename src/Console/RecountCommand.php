@@ -22,7 +22,9 @@ final class RecountCommand extends Command
             $type = array_search($type, Relation::morphMap(), true) ?: $type;
         }
 
-        $count = $counters->rebuild($type ?: null);
+        $bar = $this->output->createProgressBar();
+        $count = $counters->rebuild($type ?: null, fn () => $bar->advance());
+        $bar->clear();
 
         $this->components->info("Recounted {$count} item(s).");
 

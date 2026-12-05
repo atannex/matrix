@@ -2,6 +2,7 @@
 
 namespace Atannex\Matrix\Tests\Feature;
 
+use Atannex\Matrix\Actor;
 use Atannex\Matrix\Contracts\MatrixEvent;
 use Atannex\Matrix\Events\Reacted;
 use Atannex\Matrix\Events\Unreacted;
@@ -75,6 +76,30 @@ class ReactionsTest extends TestCase
         $article->matrix($actor)->unlike();
 
         $this->assertSame([], $article->matrixStats()->all());
+    }
+
+    public function test_queued_events_carry_no_session_full_ip_or_account_attributes(): void
+    {
+        Event::fake([Reacted::class]);
+        $article = $this->article();
+        $user = $this->user();
+        $actor = new Actor('user_'.$user->id, $user, 'secret-session', '203.0.113.7', 'Mozilla/5.0 Test');
+
+        $article->matrix($actor)->like();
+
+        Event::assertDispatched(Reacted::class, function (Reacted $event) use ($user, $article) {
+            $payload = serialize($event);
+            $restored = unserialize($payload);
+
+            $this->assertStringNotContainsString('secret-session', $payload);
+            $this->assertStringNotContainsString('203.0.113.7', $payload);
+            $this->assertStringNotContainsString((string) $user->getAttribute('email'), $payload);
+            $this->assertTrue($restored->actor->user->is($user));
+            $this->assertTrue($restored->subject->is($article));
+            $this->assertSame('203.0.113.0', $restored->actor->ipAddress);
+
+            return true;
+        });
     }
 
     public function test_toggle_takes_the_same_reaction_back(): void

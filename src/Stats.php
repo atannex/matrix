@@ -8,6 +8,7 @@ use ArrayAccess;
 use Carbon\CarbonInterface;
 use Illuminate\Contracts\Support\Arrayable;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Date;
 use JsonSerializable;
 use LogicException;
 
@@ -176,7 +177,7 @@ final class Stats implements Arrayable, ArrayAccess, JsonSerializable
 
     /**
      * @return array<int, int> score => share of ratings in percent (needs the
-     *                         "ratings.value.{n}" histogram metrics)
+     *                         "ratings.{n}" / "ratings:{dimension}.{n}" metrics)
      */
     public function ratingHistogram(?string $dimension = null): array
     {
@@ -265,7 +266,7 @@ final class Stats implements Arrayable, ArrayAccess, JsonSerializable
      */
     public function hotness(?CarbonInterface $since = null, ?float $gravity = null): float
     {
-        $since ??= $this->item?->getAttribute('published_at') ?? $this->item?->getAttribute('created_at');
+        $since ??= Date::make($this->item?->getAttribute('published_at') ?? $this->item?->getAttribute('created_at'));
 
         if ($since === null) {
             throw new LogicException('Hotness needs the item\'s age: pass $since.');
@@ -289,7 +290,7 @@ final class Stats implements Arrayable, ArrayAccess, JsonSerializable
 
     public function __isset(string $metric): bool
     {
-        return true;
+        return isset($this->values[$metric]);
     }
 
     public function offsetExists(mixed $offset): bool

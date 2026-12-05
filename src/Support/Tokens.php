@@ -13,7 +13,8 @@ use Illuminate\Database\Eloquent\Relations\Relation;
  * beacons and API calls: proof the request comes from a page this site
  * rendered for that item, so engagement cannot be posted for arbitrary ids.
  *
- * Token: base64url(AES-256-GCM("{morph type}|{id}|{issued at}")) "." base64url(HMAC-SHA256)
+ * Token: base64url(AES-256-GCM("2|{morph type}|{issued at}|{id}")) "." base64url(HMAC-SHA256)
+ * (1.4 and earlier: "{morph type}|{id}|{issued at}", still read until they expire)
  *
  * The payload is encrypted, so a page never reveals which model or key an
  * item has.
@@ -26,13 +27,15 @@ final class Tokens
 
     private const TAG_LENGTH = 16;
 
+    private const VERSION = '2';
+
     public function __construct(
         private readonly string $key,
     ) {}
 
     public function issue(Model $item): string
     {
-        $payload = $this->encode($this->encrypt(implode('|', [$item->getMorphClass(), $item->getKey(), now()->getTimestamp()])));
+        $payload = $this->encode($this->encrypt(implode('|', [self::VERSION, $item->getMorphClass(), now()->getTimestamp(), $item->getKey()])));
 
         return $payload.'.'.$this->sign($payload);
     }
@@ -43,7 +46,47 @@ final class Tokens
      */
     public function resolve(?string $token): (Model&Engageable)|null
     {
-        [$payload, $signature] = array_pad(explode('.', (string) $token, 2), 2, '');
+        return $this->resolveMany([(string) $token])[(string) $token] ?? null;
+    }
+
+    /**
+     * resolve() for many tokens, one query per model type. Tokens that are
+     * invalid, expired or point at a missing item are left out.
+     *
+     * @param  array<int, string>  $tokens
+     * @return array<string, Model&Engageable> token => item
+     */
+    public function resolveMany(array $tokens): array
+    {
+        $wanted = [];
+
+        foreach (array_unique($tokens) as $token) {
+            if ($parsed = $this->parse($token)) {
+                $wanted[$parsed[0]][$token] = $parsed[1];
+            }
+        }
+
+        $items = [];
+
+        foreach ($wanted as $class => $ids) {
+            $found = $class::query()->findMany(array_values(array_unique($ids)))->keyBy(fn (Model $item) => (string) $item->getKey());
+
+            foreach ($ids as $token => $id) {
+                if (($item = $found->get((string) $id)) instanceof Engageable) {
+                    $items[$token] = $item;
+                }
+            }
+        }
+
+        return $items;
+    }
+
+    /**
+     * @return array{0: class-string<Model&Engageable>, 1: string}|null
+     */
+    private function parse(string $token): ?array
+    {
+        [$payload, $signature] = array_pad(explode('.', $token, 2), 2, '');
 
         if ($payload === '' || ! hash_equals($this->sign($payload), $signature)) {
             return null;
@@ -56,11 +99,16 @@ final class Tokens
             return null;
         }
 
-        [$type, $id, $issuedAt] = array_pad(explode('|', $plain, 3), 3, null);
+        // The id goes last, so a string key may contain "|".
+        if (str_starts_with($plain, self::VERSION.'|')) {
+            [$type, $issuedAt, $id] = array_pad(explode('|', substr($plain, strlen(self::VERSION) + 1), 3), 3, null);
+        } else {
+            [$type, $id, $issuedAt] = array_pad(explode('|', $plain, 3), 3, null); // issued by 1.4 or earlier
+        }
 
         $lifetime = (int) config('matrix.tokens.lifetime', 1440) * 60;
 
-        if (! is_numeric($issuedAt) || (int) $issuedAt < now()->getTimestamp() - $lifetime) {
+        if ($id === null || ! is_numeric($issuedAt) || (int) $issuedAt < now()->getTimestamp() - $lifetime) {
             return null;
         }
 
@@ -70,9 +118,7 @@ final class Tokens
             return null;
         }
 
-        $item = $class::query()->find($id);
-
-        return $item instanceof Engageable ? $item : null;
+        return [$class, $id];
     }
 
     private function sign(string $payload): string

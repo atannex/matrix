@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Atannex\Matrix\Signals\Concerns;
 
+use Illuminate\Database\Eloquent\Model;
+
 /**
  * Rows that are engageable themselves (comments, reviews) collect their own
  * reactions, reports and totals. When the item they are about, or their
@@ -11,24 +13,30 @@ namespace Atannex\Matrix\Signals\Concerns;
  */
 trait ForgetsContentEngagement
 {
-    public function forget(string $type, int|string $id): void
+    /**
+     * @param  array<int, int|string>  $ids
+     */
+    public function forgetMany(string $type, array $ids): void
     {
         if ($this->table() === null || $this->model() === null) {
             return;
         }
 
-        $contentType = (new ($this->model()))->getMorphClass();
+        $contentIds = [];
 
-        foreach ($this->base($type)->where('engageable_type', $type)->where('engageable_id', $id)->pluck('id') as $contentId) {
-            $this->matrix()->forgetKey($contentType, $contentId);
+        foreach (array_chunk($ids, 500) as $chunk) {
+            array_push($contentIds, ...$this->base($type)->where('engageable_type', $type)->whereIn('engageable_id', $chunk)->pluck('id')->all());
         }
 
-        parent::forget($type, $id);
+        if ($contentIds !== []) {
+            $this->matrix()->forgetKeys((new ($this->model()))->getMorphClass(), $contentIds);
+        }
+
+        parent::forgetMany($type, $ids);
     }
 
     /**
-     * A deleted account's posts go with it, each through its model so its
-     * replies, its own engagement and the item's totals follow.
+     * A deleted account's posts go with it (removeAuthored).
      */
     public function forgetUser(int|string $userId): array
     {
@@ -45,10 +53,19 @@ trait ForgetsContentEngagement
                     continue;
                 }
 
-                method_exists($content, 'forceDelete') ? $content->forceDelete() : $content->delete();
+                $this->removeAuthored($content);
             }
         }
 
         return [];
+    }
+
+    /**
+     * Remove what a deleted account wrote (its replies, own engagement and
+     * the item's totals follow through the model's events).
+     */
+    protected function removeAuthored(Model $content): void
+    {
+        method_exists($content, 'forceDelete') ? $content->forceDelete() : $content->delete();
     }
 }

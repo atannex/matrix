@@ -6,6 +6,7 @@ namespace Atannex\Matrix;
 
 use Atannex\Detector\Detector;
 use Illuminate\Contracts\Auth\Authenticatable;
+use Illuminate\Contracts\Auth\MustVerifyEmail;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Str;
 use Symfony\Component\HttpFoundation\IpUtils;
@@ -73,7 +74,14 @@ final readonly class Actor
             return false;
         }
 
-        return ! method_exists($this->user, 'hasVerifiedEmail') || $this->user->hasVerifiedEmail();
+        $user = $this->user;
+
+        if (! method_exists($user, 'hasVerifiedEmail')) {
+            return true;
+        }
+
+        /** @var MustVerifyEmail $user */
+        return $user->hasVerifiedEmail();
     }
 
     public function is(?self $other): bool
@@ -142,6 +150,37 @@ final readonly class Actor
         }
 
         return $attributes;
+    }
+
+    /**
+     * Queued listeners and broadcasts serialize the actor: keep the account
+     * as a reference (not its attributes) and leave the session id and the
+     * full IP behind.
+     *
+     * @return array<string, mixed>
+     */
+    public function __serialize(): array
+    {
+        return [
+            'key' => $this->key,
+            'user' => $this->user instanceof Model ? [$this->user::class, $this->user->getKey(), $this->user->getConnectionName()] : null,
+            'ipAddress' => $this->anonymizedIp(),
+            'userAgent' => $this->userAgent,
+        ];
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     */
+    public function __unserialize(array $data): void
+    {
+        [$class, $id, $connection] = $data['user'] ?? [null, null, null];
+
+        $this->key = $data['key'];
+        $this->user = $class === null ? null : $class::on($connection)->find($id);
+        $this->sessionId = null;
+        $this->ipAddress = $data['ipAddress'];
+        $this->userAgent = $data['userAgent'];
     }
 
     /**

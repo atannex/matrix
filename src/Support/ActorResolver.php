@@ -52,19 +52,28 @@ final class ActorResolver implements ResolvesActors
         return Actor::keyForGuest($request->attributes->get(self::REQUEST_ATTRIBUTE));
     }
 
+    /**
+     * This browser's guest key when it already has one, without issuing the
+     * cookie.
+     */
+    public function knownGuestKey(): ?string
+    {
+        $request = $this->request();
+        $id = $request->attributes->get(self::REQUEST_ATTRIBUTE) ?? $this->cookieId($request);
+
+        return is_string($id) ? Actor::keyForGuest($id) : null;
+    }
+
     private function browserId(Request $request): string
     {
-        $name = (string) config('matrix.cookie.name');
-        $id = $request->cookie($name);
-
-        if (is_string($id) && Str::isUuid($id)) {
+        if ($id = $this->cookieId($request)) {
             return $id;
         }
 
         $id = (string) Str::uuid();
 
         $this->cookies->queue($this->cookies->make(
-            name: $name,
+            name: (string) config('matrix.cookie.name'),
             value: $id,
             minutes: (int) config('matrix.cookie.lifetime'),
             secure: $request->isSecure() ?: null,
@@ -73,6 +82,13 @@ final class ActorResolver implements ResolvesActors
         ));
 
         return $id;
+    }
+
+    private function cookieId(Request $request): ?string
+    {
+        $id = $request->cookie((string) config('matrix.cookie.name'));
+
+        return is_string($id) && Str::isUuid($id) ? $id : null;
     }
 
     private function request(): Request

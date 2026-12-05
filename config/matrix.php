@@ -34,6 +34,10 @@ return [
     'cookie' => [
         'name' => env('MATRIX_COOKIE', 'matrix_actor'),
         'lifetime' => 60 * 24 * 365 * 2, // minutes (two years)
+        // Issue it with the page that renders a token, so the page's first
+        // beacons and API calls arrive as one guest rather than racing to
+        // create several. Off: issued on the first beacon or API call.
+        'issue_on_render' => true,
     ],
 
     'claim_on_login' => true,
@@ -70,8 +74,18 @@ return [
     'signals' => [
         'view' => ['guests' => true, 'window' => 30],          // minutes a reload is not a new view
         'read' => ['guests' => true, 'max_seconds' => 1800],   // cap per beacon
-        'click' => ['guests' => true, 'debounce' => 10, 'retention' => 90], // seconds; days raw rows are kept
-        'share' => ['guests' => true, 'platforms' => null],     // null = any platform name
+        'click' => [
+            'guests' => true,
+            'debounce' => 10,   // seconds
+            'retention' => 90,  // days raw rows are kept
+            // Placements counted apart as "clicks.{placement}"; others still count in "clicks".
+            'placements' => ['home', 'feed', 'search', 'related', 'trending', 'profile', 'notification', 'email'],
+        ],
+        'share' => [
+            'guests' => true,
+            // Accepted platforms; null accepts any name (each one becomes a metric, so keep it a list).
+            'platforms' => ['link', 'email', 'sms', 'whatsapp', 'telegram', 'messenger', 'facebook', 'x', 'linkedin', 'reddit', 'pinterest', 'threads', 'bluesky', 'mastodon', 'native'],
+        ],
         'reaction' => ['guests' => true],
         'rating' => ['guests' => true],
         'review' => ['guests' => true],
@@ -108,8 +122,9 @@ return [
     | Ratings
     |--------------------------------------------------------------------------
     |
-    | dimensions: criteria an item can be rated on ("overall" is the default).
-    | null allows any dimension name. The Bayesian prior pulls items with few
+    | dimensions: criteria an item can be rated on besides "overall", e.g.
+    | ['quality', 'value']. null allows any name (each one becomes metrics
+    | anyone can create, so keep it a list). The Bayesian prior pulls items with few
     | votes toward "mean" as if they had "weight" extra votes.
     |
     */
@@ -117,7 +132,7 @@ return [
     'ratings' => [
         'min' => 1,
         'max' => 5,
-        'dimensions' => null,
+        'dimensions' => [],
         'toggle' => true, // giving the same score again takes the rating back
         'bayesian' => ['mean' => 3.0, 'weight' => 5],
     ],
@@ -226,17 +241,8 @@ return [
         'follow' => ['actor' => [30, 60], 'ip' => [120, 60]],
         'report' => ['actor' => [5, 600], 'ip' => [20, 600]],
         'beacon' => ['actor' => [120, 60], 'ip' => [240, 60]],
+        'batch' => ['actor' => [60, 60], 'ip' => [240, 60]],
     ],
-
-    /*
-    |--------------------------------------------------------------------------
-    | Tracking tokens
-    |--------------------------------------------------------------------------
-    |
-    | Pages embed a signed token per item; beacons and API calls send it back,
-    | so engagement cannot be posted for items the site never showed. Minutes.
-    |
-    */
 
     /*
     | Tracking beacons (/matrix/beacon/*). "silent" answers 204 for unknown
@@ -248,6 +254,16 @@ return [
         'silent' => false,
         'click_targets' => null,
     ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Tracking tokens
+    |--------------------------------------------------------------------------
+    |
+    | Pages embed a signed token per item; beacons and API calls send it back,
+    | so engagement cannot be posted for items the site never showed. Minutes.
+    |
+    */
 
     'tokens' => [
         'lifetime' => 60 * 24,
@@ -308,6 +324,9 @@ return [
 
     // Key type of engageable models: integer, uuid or ulid (read by the migration).
     'morph_key' => 'integer',
+
+    // Key type of user_model: integer, uuid or ulid (read by the migration).
+    'user_key' => 'integer',
 
     'models' => [
         'view' => View::class,

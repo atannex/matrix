@@ -7,6 +7,7 @@ namespace Atannex\Matrix;
 use Atannex\Matrix\Contracts\Engageable;
 use Atannex\Matrix\Contracts\Moderatable;
 use Atannex\Matrix\Contracts\ResolvesActors;
+use Atannex\Matrix\Enums\ReportStatus;
 use Atannex\Matrix\Enums\Status;
 use Atannex\Matrix\Events\Engagement;
 use Atannex\Matrix\Events\Moderated;
@@ -38,6 +39,9 @@ use InvalidArgumentException;
  */
 final class Matrix
 {
+    /** Who is moderating while moderate() saves (null: whoever the request is). */
+    private ?Actor $moderator = null;
+
     public function __construct(
         private readonly Registry $signals,
         private readonly Counters $counters,
@@ -95,8 +99,60 @@ final class Matrix
         return $this->counters->many($items);
     }
 
+    /**
+     * The actor's own engagement with many items (what Subject::state()
+     * returns for one), in at most one query per signal and model type, so
+     * a feed costs the same as a single item. Keyed by "{morph type}|{key}".
+     *
+     * @param  iterable<Model>  $items
+     * @return array<string, array{reaction: ?string, ratings: array<string, int>, review: int|string|null, bookmarked: bool, following: bool, reported: bool}>
+     */
+    public function statesFor(iterable $items, ?Actor $actor = null): array
+    {
+        $actor ??= $this->actor();
+        $states = [];
+
+        foreach (collect($items)->filter()->groupBy(fn (Model $item) => $item->getMorphClass()) as $type => $group) {
+            // The actor's rows of a signal about these items; null when none of them takes the signal.
+            $rows = fn (string $signal) => $group->contains(fn (Model $item) => $this->supports($item, $signal))
+                ? $this->signals->get($signal)->newQuery($type)
+                    ->where('engageable_type', $type)
+                    ->whereIn('engageable_id', $group->map->getKey()->all())
+                    ->where('actor_key', $actor->key)
+                : null;
+
+            $reactions = $rows('reaction')?->pluck('type', 'engageable_id') ?? collect();
+            $ratings = ($rows('rating')?->get(['engageable_id', 'dimension', 'value']) ?? collect())->groupBy('engageable_id');
+            // Oldest first, so the latest review per item is the one kept.
+            $reviews = $rows('review')?->orderBy('created_at')->orderBy('id')->pluck('id', 'engageable_id') ?? collect();
+            $bookmarked = ($rows('bookmark')?->distinct()->pluck('engageable_id') ?? collect())->flip();
+            $following = ($rows('follow')?->pluck('engageable_id') ?? collect())->flip();
+            $reported = ($rows('report')?->where('status', ReportStatus::Open->value)->pluck('engageable_id') ?? collect())->flip();
+
+            foreach ($group as $item) {
+                $key = $item->getKey();
+                $has = fn (string $signal) => $this->supports($item, $signal);
+
+                $states[$type.'|'.$key] = [
+                    'reaction' => $has('reaction') ? $reactions->get($key) : null,
+                    'ratings' => $has('rating') ? $ratings->get($key, collect())->mapWithKeys(fn (Model $rating) => [$rating->dimension => (int) $rating->value])->all() : [],
+                    'review' => $has('review') ? $reviews->get($key) : null,
+                    'bookmarked' => $has('bookmark') && $bookmarked->has($key),
+                    'following' => $has('follow') && $following->has($key),
+                    'reported' => $has('report') && $reported->has($key),
+                ];
+            }
+        }
+
+        return $states;
+    }
+
     public function token(Model $item): string
     {
+        if (config('matrix.cookie.issue_on_render', true)) {
+            $this->actors->guestKey(); // once per request; queues the cookie when the browser has none
+        }
+
         return $this->tokens->issue($item);
     }
 
@@ -220,7 +276,14 @@ final class Matrix
             throw EngagementRefused::forbidden();
         }
 
-        $content->forceFill(['status' => $status])->save();
+        // writtenContentChanged() announces the change in the moderator's name.
+        $this->moderator = $moderator;
+
+        try {
+            $content->forceFill(['status' => $status])->save();
+        } finally {
+            $this->moderator = null;
+        }
 
         return $content;
     }
@@ -229,17 +292,17 @@ final class Matrix
      * Keep the commented item's totals in step and announce moderation;
      * called by the Comment model whenever a comment changes.
      */
-    public function commentsChanged(Comment $comment): void
+    public function commentsChanged(Comment $comment, bool $created = false): void
     {
-        $this->writtenContentChanged($comment, 'comment', 'comments');
+        $this->writtenContentChanged($comment, 'comment', 'comments', $created);
     }
 
-    public function reviewsChanged(Review $review): void
+    public function reviewsChanged(Review $review, bool $created = false): void
     {
-        $this->writtenContentChanged($review, 'review', 'reviews');
+        $this->writtenContentChanged($review, 'review', 'reviews', $created);
     }
 
-    private function writtenContentChanged(Comment|Review $content, string $signal, string $metric): void
+    private function writtenContentChanged(Comment|Review $content, string $signal, string $metric, bool $created): void
     {
         $type = $content->getAttribute('engageable_type');
         $id = $content->getAttribute('engageable_id');
@@ -256,11 +319,9 @@ final class Matrix
         $this->counters->refresh($type, $id, $this->signals->get($signal));
 
         $live = $content->exists && ! (method_exists($content, 'trashed') && $content->trashed());
-        // wasRecentlyCreated stays true for the instance's lifetime; an insert leaves no changes.
-        $justCreated = $content->wasRecentlyCreated && $content->getChanges() === [];
-        $statusChanged = ! $justCreated && $content->wasChanged('status');
+        $statusChanged = ! $created && $content->wasChanged('status');
 
-        if ($live && $content->isApproved() && ($justCreated || $statusChanged)) {
+        if ($live && $content->isApproved() && ($created || $statusChanged)) {
             $this->counters->incrementKey($type, $id, [], [$metric => 1]);
         }
 
@@ -270,7 +331,7 @@ final class Matrix
                 ? ($content->getPrevious()['status'] ?? null)
                 : $content->getRawOriginal('status');
 
-            $this->dispatch(new Moderated($content, $this->actor(), $content, [
+            $this->dispatch(new Moderated($content, $this->moderator ?? $this->actor(), $content, [
                 'from' => $from instanceof Status ? $from : Status::tryFrom((string) $from),
                 'to' => $content->status,
             ]));
@@ -290,7 +351,8 @@ final class Matrix
      */
     public function claim(string $guestKey, Actor $account): int
     {
-        if ($account->isGuest() || $guestKey === $account->key) {
+        // Only a guest's rows move: never another account's.
+        if ($account->isGuest() || ! str_starts_with($guestKey, 'guest_')) {
             return 0;
         }
 
@@ -328,11 +390,21 @@ final class Matrix
      */
     public function forgetKey(string $type, int|string $id): void
     {
+        $this->forgetKeys($type, [$id]);
+    }
+
+    /**
+     * forgetKey() for several items of one type, a batch of rows per query.
+     *
+     * @param  array<int, int|string>  $ids
+     */
+    public function forgetKeys(string $type, array $ids): void
+    {
         foreach ($this->signals->all() as $signal) {
-            $signal->forget($type, $id);
+            $signal->forgetMany($type, $ids);
         }
 
-        $this->counters->forget($type, $id);
+        $this->counters->forgetMany($type, $ids);
     }
 
     /**

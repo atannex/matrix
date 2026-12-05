@@ -31,6 +31,9 @@ class Comment extends Model implements Engageable, Moderatable
 
     public const MATRIX_KEY = 'comment';
 
+    /** Actor key prefix of a comment whose author deleted their account. */
+    public const ORPHANED = 'deleted_';
+
     protected $guarded = ['id'];
 
     protected $casts = [
@@ -44,8 +47,9 @@ class Comment extends Model implements Engageable, Moderatable
      */
     protected static function booted(): void
     {
-        static::saved(function (Comment $comment) {
-            if (($comment->wasRecentlyCreated && $comment->getChanges() === []) || $comment->wasChanged('status')) {
+        static::created(fn (Comment $comment) => Matrix::commentsChanged($comment, created: true));
+        static::updated(function (Comment $comment) {
+            if ($comment->wasChanged('status')) {
                 Matrix::commentsChanged($comment);
             }
         });
@@ -60,15 +64,31 @@ class Comment extends Model implements Engageable, Moderatable
             }
 
             if (config('matrix.cleanup_on_delete', true)) {
-                foreach ($replies as $id) {
-                    Matrix::forgetKey($comment->getMorphClass(), $id);
-                }
+                Matrix::forgetKeys($comment->getMorphClass(), $replies);
             }
 
             $comment->newQuery()->whereKey($replies)->delete();
         });
 
-        static::deleted(fn (Comment $comment) => Matrix::commentsChanged($comment));
+        static::deleted(function (Comment $comment) {
+            Matrix::commentsChanged($comment);
+
+            // A placeholder kept for its replies goes with the last of them.
+            $parent = $comment->parent_id === null ? null : $comment->newQuery()->find($comment->parent_id);
+
+            if ($parent?->isOrphaned() && ! $parent->replies()->exists()) {
+                $parent->delete();
+            }
+        });
+    }
+
+    /**
+     * Its author deleted their account; it stays, without author or text,
+     * so the replies of others keep their place in the thread.
+     */
+    public function isOrphaned(): bool
+    {
+        return str_starts_with((string) $this->getAttribute('actor_key'), self::ORPHANED);
     }
 
     public function matrixSignals(): ?array
@@ -78,7 +98,7 @@ class Comment extends Model implements Engageable, Moderatable
 
     public function acceptsEngagement(?string $signal = null): bool
     {
-        return $this->isApproved();
+        return $this->isApproved() && ! $this->isOrphaned();
     }
 
     public function parent(): BelongsTo
